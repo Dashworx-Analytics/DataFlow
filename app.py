@@ -7,9 +7,6 @@ from pathlib import Path
 import io
 import sys
 import os
-from urllib import error as urllib_error
-from urllib import parse as urllib_parse
-from urllib import request as urllib_request
 
 # Import the processing functions from main.py
 from main import (
@@ -18,8 +15,6 @@ from main import (
     write_clean_csv, find_unbalanced_quote_lines,
     infer_column, simple_header, strip_cell
 )
-from column_validation import validate_column_names, validate_data_types
-from activity_logging import build_processing_activity, record_processing_activity
 
 
 def _apply_column_renames(df_sheet, sheet_name, override_types, override_date_formats):
@@ -37,25 +32,6 @@ def _apply_column_renames(df_sheet, sheet_name, override_types, override_date_fo
     return df_renamed, override_types_renamed, override_date_formats_renamed or None
 
 
-def _start_schema_apply(sheet_name):
-    """Show schema-apply progress from the beginning of the form rerun."""
-    st.session_state[f"schema_changes_applying_{sheet_name}"] = True
-
-
-def _record_successful_processing(project_url, publishable_key, selected_profile, file_extension, sheet_names):
-    """Record non-sensitive usage metadata after processing completes successfully."""
-    payload = build_processing_activity(
-        selected_profile=selected_profile,
-        file_extension=file_extension,
-        processed_sheet_names=sheet_names,
-        raw_dataframes=st.session_state.get("raw_dataframes", {}),
-        inferred_schemas=st.session_state.get("inferred_schemas", {}),
-        selected_types=st.session_state.get("user_selected_types", {}),
-        column_renames=st.session_state.get("user_column_renames", {}),
-    )
-    record_processing_activity(project_url, publishable_key, payload)
-
-
 # ============================================================================
 # PAGE CONFIGURATION (Must be first Streamlit command)
 # ============================================================================
@@ -65,400 +41,6 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed"
 )
-
-
-class ProfileRegistryError(RuntimeError):
-    """Raised when published business profiles cannot be loaded."""
-
-
-PROFILE_PROCESSING_STATE_KEYS = (
-    'uploaded_file_name',
-    'schema_review_done',
-    'inferred_schemas',
-    'raw_dataframes',
-    'processed',
-    'output_files',
-    'user_selected_types',
-    'sheet_names',
-    'selected_sheet',
-    'user_selected_date_formats',
-    'user_column_renames',
-    'processed_sheets',
-    'column_validation_results',
-    'column_validation_passed',
-    'column_validation_profile_id',
-    'schema_corrections_valid',
-    'schema_correction_errors',
-)
-
-
-def _get_app_setting(name, nested_name):
-    """Read configuration from environment variables or Streamlit secrets."""
-    value = os.getenv(name, "").strip()
-    if value:
-        return value
-
-    try:
-        value = str(st.secrets.get(name, "")).strip()
-        if value:
-            return value
-
-        supabase_settings = st.secrets.get("supabase", {})
-        value = str(supabase_settings.get(nested_name, "")).strip()
-        if value:
-            return value
-    except (AttributeError, KeyError, FileNotFoundError):
-        pass
-
-    return ""
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def load_published_business_profiles(project_url, _publishable_key):
-    """Load published schemas from Supabase and expose them as business profiles."""
-    if not project_url or not _publishable_key:
-        raise ProfileRegistryError("The business profile registry is not configured.")
-
-    query = urllib_parse.urlencode({
-        "select": "id,name,description,version,columns,extra_column_policy,duplicate_column_policy,updated_at",
-        "status": "eq.published",
-        "order": "name.asc",
-    })
-    endpoint = f"{project_url.rstrip('/')}/rest/v1/dataflow_schemas?{query}"
-    profile_request = urllib_request.Request(
-        endpoint,
-        headers={
-            "Accept": "application/json",
-            "apikey": _publishable_key,
-            "Authorization": f"Bearer {_publishable_key}",
-        },
-    )
-
-    try:
-        with urllib_request.urlopen(profile_request, timeout=10) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except urllib_error.HTTPError as exc:
-        raise ProfileRegistryError(
-            f"The profile registry returned an error ({exc.code})."
-        ) from exc
-    except (urllib_error.URLError, TimeoutError) as exc:
-        raise ProfileRegistryError(
-            "The profile registry could not be reached. Please try again."
-        ) from exc
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ProfileRegistryError(
-            "The profile registry returned an invalid response."
-        ) from exc
-
-    if not isinstance(payload, list):
-        raise ProfileRegistryError("The profile registry returned an invalid response.")
-
-    profiles = []
-    for row in payload:
-        if not isinstance(row, dict):
-            continue
-
-        profile_id = str(row.get("id", "")).strip()
-        profile_name = str(row.get("name", "")).strip()
-        columns = row.get("columns", [])
-        if not profile_id or not profile_name or not isinstance(columns, list):
-            continue
-
-        profiles.append({
-            "id": profile_id,
-            "name": profile_name,
-            "description": str(row.get("description", "")).strip(),
-            "version": row.get("version", 1),
-            "columns": columns,
-            "extra_column_policy": row.get("extra_column_policy", "block"),
-            "duplicate_column_policy": row.get("duplicate_column_policy", "block"),
-            "updated_at": row.get("updated_at"),
-        })
-
-    return profiles
-
-
-def _clear_processing_state():
-    """Clear file-specific state without changing the selected business profile."""
-    for key in PROFILE_PROCESSING_STATE_KEYS:
-        st.session_state.pop(key, None)
-
-
-def _on_business_profile_change():
-    """Reset any uploaded-file state when the user changes business profile."""
-    _clear_processing_state()
-    st.session_state.pop("selected_business_profile_schema", None)
-
-
-def _headers_from_first_row(header_frame):
-    """Return the unmodified first row used as headers, preserving duplicates."""
-    if header_frame is None or header_frame.empty:
-        return []
-    return header_frame.iloc[0].tolist()
-
-
-def validate_uploaded_sheets(raw_headers_by_sheet, selected_profile):
-    """Validate every uploaded sheet against the selected published schema."""
-    return {
-        sheet_name: validate_column_names(
-            headers,
-            selected_profile.get("columns", []),
-            normalizer=simple_header,
-            extra_column_policy=selected_profile.get("extra_column_policy", "block"),
-            duplicate_column_policy=selected_profile.get("duplicate_column_policy", "block"),
-        )
-        for sheet_name, headers in raw_headers_by_sheet.items()
-    }
-
-
-def add_data_type_validation(validation_results, inferred_schemas, selected_profile):
-    """Add inferred-value type checks to sheets that passed header validation."""
-    for sheet_name, result in validation_results.items():
-        inferred_schema = inferred_schemas.get(sheet_name)
-        if not result.get("can_process") or inferred_schema is None:
-            continue
-
-        type_result = validate_data_types(
-            inferred_schema,
-            selected_profile.get("columns", []),
-        )
-        result.update(type_result)
-
-        if type_result["type_mismatches"]:
-            result["warning_reasons"].append(
-                "Some detected data types differ from the profile and must be reviewed before processing."
-            )
-        if type_result["unverifiable_type_columns"]:
-            result["warning_reasons"].append(
-                "Some data types could not be verified because those columns contain no values."
-            )
-
-        result["can_process"] = not result["blocking_reasons"]
-
-    return validation_results
-
-
-def validate_schema_review_changes(selected_types, renames, selected_profile):
-    """Validate the user's reviewed names and types before processing."""
-    if not selected_profile.get("columns"):
-        return {
-            "is_valid": True,
-            "errors": [],
-            "name_result": {
-                "missing_columns": [],
-                "unmatched_unexpected_columns": [],
-                "duplicate_columns": [],
-            },
-            "type_result": {"type_mismatches": []},
-        }
-
-    final_names = {
-        original_name: simple_header(renames.get(original_name, original_name))
-        for original_name in selected_types
-    }
-    name_result = validate_column_names(
-        list(final_names.values()),
-        selected_profile.get("columns", []),
-        normalizer=lambda value: value,
-        extra_column_policy=selected_profile.get("extra_column_policy", "block"),
-        duplicate_column_policy=selected_profile.get("duplicate_column_policy", "block"),
-        allow_renames=False,
-    )
-
-    reviewed_schema = {
-        final_names[original_name]: {
-            "type": selected_type,
-            "total_count": 1,
-            "source_non_null_count": 1,
-        }
-        for original_name, selected_type in selected_types.items()
-        if final_names.get(original_name)
-    }
-    type_result = validate_data_types(
-        reviewed_schema,
-        selected_profile.get("columns", []),
-    )
-
-    errors = list(name_result["blocking_reasons"])
-    if type_result["type_mismatches"]:
-        errors.append("One or more selected data types do not match the profile.")
-
-    return {
-        "is_valid": not errors,
-        "errors": errors,
-        "name_result": name_result,
-        "type_result": type_result,
-    }
-
-
-def schema_correction_error_message(review_result):
-    """Build a concise, persistent message for invalid schema-review changes."""
-    details = []
-    name_result = review_result["name_result"]
-    type_result = review_result["type_result"]
-
-    if name_result["missing_columns"]:
-        details.append("Missing: " + ", ".join(name_result["missing_columns"]))
-    if name_result["unmatched_unexpected_columns"]:
-        details.append(
-            "Unexpected: " + ", ".join(name_result["unmatched_unexpected_columns"])
-        )
-    if name_result["duplicate_columns"]:
-        details.append("Duplicate: " + ", ".join(name_result["duplicate_columns"]))
-    if type_result["type_mismatches"]:
-        details.append(
-            "Wrong type: "
-            + ", ".join(
-                f"{item['column']} (expected {item['expected_type']}, selected {item['inferred_type']})"
-                for item in type_result["type_mismatches"]
-            )
-        )
-
-    return " | ".join(details) or "The reviewed schema does not match the selected profile."
-
-
-def _render_column_list(title, columns):
-    """Render column names without interpreting them as HTML or Markdown."""
-    if not columns:
-        return
-    st.markdown(f"**{title}**")
-    st.code("\n".join(columns), language=None)
-
-
-def render_column_validation_results(validation_results, selected_profile):
-    """Show clear validation results before the existing schema review."""
-    if not validation_results:
-        return
-
-    st.markdown("---")
-    st.markdown("<h2>Column & Data Type Validation</h2>", unsafe_allow_html=True)
-
-    can_process = all(
-        result.get("can_process", False)
-        for result in validation_results.values()
-    )
-    has_warnings = any(
-        result.get("warning_reasons")
-        for result in validation_results.values()
-    )
-
-    if not can_process:
-        st.error(
-            "Validation failed because one or more required columns do not exist in the file. "
-            "Upload a corrected file before processing."
-        )
-    elif has_warnings:
-        st.warning(
-            "Validation found items to review. Continue to Schema Review to correct column names "
-            "or data types before processing."
-        )
-    else:
-        st.success(
-            f"Validation passed for {selected_profile['name']}. "
-            "All required column names and data types are compatible."
-        )
-
-    multiple_sheets = len(validation_results) > 1
-    for sheet_name, result in validation_results.items():
-        review_required = bool(result.get("rename_required") or result.get("type_mismatches"))
-        status_label = (
-            "Blocked"
-            if not result["can_process"]
-            else ("Review needed" if review_required else "Passed")
-        )
-        with st.expander(
-            f"{sheet_name} · {status_label}",
-            expanded=multiple_sheets or not result["can_process"] or bool(result["warning_reasons"]),
-        ):
-            expected_count = len(result["expected_columns"])
-            uploaded_count = len(result["actual_columns"])
-            metric_columns = st.columns(3)
-            metric_columns[0].metric("Expected", expected_count)
-            metric_columns[1].metric("Uploaded", uploaded_count)
-            metric_columns[2].metric(
-                "Status",
-                status_label,
-            )
-
-            case_expected = {
-                mismatch["expected"] for mismatch in result["case_mismatches"]
-            }
-            case_uploaded = {
-                mismatch["uploaded"] for mismatch in result["case_mismatches"]
-            }
-            missing_columns = [
-                column for column in result["missing_columns"]
-                if column not in case_expected
-            ]
-            unexpected_columns = [
-                column for column in result["unexpected_columns"]
-                if column not in case_uploaded
-            ]
-
-            if result["case_mismatches"]:
-                st.markdown("**Exact-name mismatches**")
-                st.dataframe(
-                    pd.DataFrame([
-                        {
-                            "Expected column": mismatch["expected"],
-                            "Uploaded column": mismatch["uploaded"],
-                        }
-                        for mismatch in result["case_mismatches"]
-                    ]),
-                    hide_index=True,
-                    use_container_width=True,
-                )
-
-            _render_column_list("Expected names not currently matched", missing_columns)
-            _render_column_list("Uploaded names available to review", unexpected_columns)
-            _render_column_list("Duplicate uploaded columns", result["duplicate_columns"])
-            _render_column_list(
-                "Duplicate columns in the selected profile",
-                result["expected_duplicate_columns"],
-            )
-
-            if result["empty_column_count"]:
-                st.error(
-                    f"{result['empty_column_count']} uploaded column(s) have an empty header."
-                )
-
-            if unexpected_columns and result["extra_column_policy"] == "allow":
-                st.info("The selected profile allows unexpected columns.")
-
-            type_mismatches = result.get("type_mismatches", [])
-            if type_mismatches:
-                st.markdown("**Incompatible data types**")
-                st.dataframe(
-                    pd.DataFrame([
-                        {
-                            "Column": mismatch["column"],
-                            "Expected type": mismatch["expected_type"],
-                            "Detected type": mismatch["inferred_type"],
-                            "Issue": mismatch["reason"],
-                        }
-                        for mismatch in type_mismatches
-                    ]),
-                    hide_index=True,
-                    use_container_width=True,
-                )
-
-            unverifiable_columns = result.get("unverifiable_type_columns", [])
-            if unverifiable_columns:
-                st.markdown("**Types not verified (empty columns)**")
-                st.dataframe(
-                    pd.DataFrame([
-                        {
-                            "Column": column["column"],
-                            "Expected type": column["expected_type"],
-                        }
-                        for column in unverifiable_columns
-                    ]),
-                    hide_index=True,
-                    use_container_width=True,
-                )
-
-            for warning in result["warning_reasons"]:
-                st.warning(warning)
 
 # ============================================================================
 # MAINTENANCE MODE CHECK
@@ -676,18 +258,6 @@ st.markdown("""
             background-color: #335169 !important;
             color: white !important;
             box-shadow: 0 2px 4px rgba(0,0,0,0.1) !important;
-        }
-
-        /* Keep the business-profile Refresh button level with its select field. */
-        .st-key-business_profile_controls [data-testid="stButton"] {
-            transform: translateY(0.5rem);
-        }
-
-        .st-key-business_profile_controls [data-testid="stButton"] > button {
-            height: 2.5rem !important;
-            min-height: 2.5rem !important;
-            padding-top: 0 !important;
-            padding-bottom: 0 !important;
         }
         
         /* Maintenance page specific styles */
@@ -1329,24 +899,6 @@ st.markdown("""
             color: #ffffff !important;
             outline: none !important;
         }
-
-        /* Make the disabled upload action visually clear until a profile is selected */
-        [data-testid="stFileUploader"] button:disabled,
-        [data-testid="stFileUploader"] button:disabled:hover,
-        [data-testid="stFileUploader"] button:disabled:focus,
-        [data-testid="stFileUploader"] button:disabled:active,
-        [data-testid="stFileUploader"] button[aria-disabled="true"],
-        [data-testid="stFileUploader"] button[aria-disabled="true"]:hover,
-        [data-testid="stFileUploader"] button[aria-disabled="true"]:focus {
-            background: #d1d5db !important;
-            background-color: #d1d5db !important;
-            border: 1px solid #d1d5db !important;
-            border-color: #d1d5db !important;
-            color: #6b7280 !important;
-            box-shadow: none !important;
-            cursor: not-allowed !important;
-            opacity: 1 !important;
-        }
         
         /* Style the clear/remove button - Hide SVG and show "Clear" text */
         [data-testid="stFileUploader"] button[data-clear-text-added],
@@ -1971,7 +1523,7 @@ def render_shared_footer():
         <p style="font-size: 0.75rem; color: #9ca3af; margin-bottom: 0.5rem;">Powered by dashworx</p>
         <p style="font-size: 0.9rem; color: #888; margin-bottom: 0.75rem;">Transform your data into ready-to-use format | Built with Streamlit</p>
         <p style="font-size: 0.85rem; color: #6b7280; margin-top: 1rem; padding-top: 1rem; border-top: 1px solid #e5e7eb;">
-            <strong>🔒 Privacy & Security:</strong> Uploaded files and cell values are processed in temporary memory and automatically deleted after your session ends.
+            <strong>🔒 Privacy & Security:</strong> Your data is processed locally and never stored on our servers. All files are processed in temporary memory and automatically deleted after your session ends.
         </p>
     </div>
     """, unsafe_allow_html=True)
@@ -2175,8 +1727,7 @@ def perform_initial_inference(df_raw: pd.DataFrame):
             'type': bq_type,
             'sample_values': sample_display,
             'null_count': null_count,
-            'total_count': len(ser),
-            'source_non_null_count': int(df_raw[col].notna().sum())
+            'total_count': len(ser)
         }
     
     return schema_info
@@ -2237,9 +1788,18 @@ def display_processing_results(temp_dir):
     
     for csv_file in csv_files:
         sheet_name = csv_file.stem
+        schema_json_file = output_dir / f"{sheet_name}_bq_schema.json"
         summary_file = output_dir / f"{sheet_name}_summary.txt"
         
         with st.expander(f"Sheet: {sheet_name}", expanded=len(csv_files) == 1):
+            
+            if schema_json_file.exists():
+                with open(schema_json_file, 'r', encoding='utf-8') as f:
+                    schema = json.load(f)
+                
+                st.markdown('<h3>🗂️ Schema (JSON)</h3>', unsafe_allow_html=True)
+                st.json(schema)
+            
             if summary_file.exists():
                 with open(summary_file, 'r', encoding='utf-8') as f:
                     summary_content = f.read()
@@ -2274,84 +1834,6 @@ def run_main_app():
     # Header
     st.markdown('<h1 class="main-header">Data Processor</h1>', unsafe_allow_html=True)
     st.markdown('<p class="sub-header">Transform your Excel and CSV files into ready-to-use format with intelligent data processing</p>', unsafe_allow_html=True)
-
-    # Business profiles are the published schemas maintained in DataFlow Admin.
-    supabase_url = _get_app_setting("SUPABASE_URL", "url")
-    supabase_publishable_key = _get_app_setting(
-        "SUPABASE_PUBLISHABLE_KEY",
-        "publishable_key",
-    )
-
-    profiles = []
-    profile_error = None
-    try:
-        profiles = load_published_business_profiles(
-            supabase_url,
-            supabase_publishable_key,
-        )
-    except ProfileRegistryError as exc:
-        profile_error = str(exc)
-
-    profile_ids = [profile["id"] for profile in profiles]
-    current_profile_id = st.session_state.get("business_profile_id")
-    if current_profile_id not in profile_ids:
-        st.session_state.pop("business_profile_id", None)
-        st.session_state.pop("selected_business_profile_schema", None)
-
-    st.markdown("---")
-    st.markdown("<h2>Select Business Profile</h2>", unsafe_allow_html=True)
-    with st.container(key="business_profile_controls"):
-        profile_column, refresh_column = st.columns([5, 1], vertical_alignment="bottom")
-
-        with profile_column:
-            selected_profile_id = st.selectbox(
-                "Choose the business this file belongs to",
-                options=profile_ids,
-                index=None,
-                format_func=lambda profile_id: next(
-                    profile["name"] for profile in profiles if profile["id"] == profile_id
-                ),
-                placeholder="Select a business profile",
-                key="business_profile_id",
-                on_change=_on_business_profile_change,
-                disabled=not profiles,
-            )
-
-        with refresh_column:
-            if st.button("Refresh", key="refresh_business_profiles", use_container_width=True):
-                load_published_business_profiles.clear()
-                st.rerun()
-
-    selected_profile = next(
-        (profile for profile in profiles if profile["id"] == selected_profile_id),
-        None,
-    )
-    has_validation_checkpoint = bool(
-        selected_profile and selected_profile.get("columns")
-    )
-
-    if profile_error:
-        st.error(profile_error)
-    elif not profiles:
-        st.info(
-            "No published business profiles are available yet. "
-            "Import and publish a schema in DataFlow Admin, then select Refresh."
-        )
-    elif selected_profile:
-        st.session_state["selected_business_profile_schema"] = selected_profile
-        column_count = len(selected_profile["columns"])
-        if has_validation_checkpoint:
-            st.success(
-                f"Using {selected_profile['name']} · "
-                f"schema v{selected_profile['version']} · {column_count} columns"
-            )
-        else:
-            st.warning(
-                f"No validation checkpoint found for {selected_profile['name']}. "
-                "You can continue and process the file, but column and data-type checks will be skipped. "
-            )
-    else:
-        st.info("Select a business profile before uploading a file.")
     
     # File upload section
     st.markdown("---")
@@ -2361,9 +1843,7 @@ def run_main_app():
         "Choose an Excel (.xlsx, .xls) or CSV file",
         type=['xlsx', 'xls', 'csv'],
         help="Maximum file size: 200MB",
-        label_visibility="collapsed",
-        disabled=selected_profile is None,
-        key=f"data_file_uploader_{selected_profile_id or 'unselected'}"
+        label_visibility="collapsed"
     )
     
     # Clear session state if file uploader is cleared (user clicked X button)
@@ -2371,7 +1851,15 @@ def run_main_app():
         # Check if we had a file before (session state exists)
         if 'uploaded_file_name' in st.session_state:
             # User cleared the file, so clear all session state
-            _clear_processing_state()
+            keys_to_clear = [
+                'uploaded_file_name', 'schema_review_done', 'inferred_schemas',
+                'raw_dataframes', 'processed', 'output_files', 'user_selected_types',
+                'sheet_names', 'selected_sheet', 'user_selected_date_formats',
+                'user_column_renames'
+            ]
+            for key in keys_to_clear:
+                if key in st.session_state:
+                    del st.session_state[key]
     
     if uploaded_file is not None:
         file_size_mb = len(uploaded_file.getvalue()) / (1024 * 1024)
@@ -2402,11 +1890,6 @@ def run_main_app():
             st.session_state['user_column_renames'] = {}
             st.session_state['sheet_names'] = []
             st.session_state['selected_sheet'] = None
-            st.session_state['column_validation_results'] = {}
-            st.session_state['column_validation_passed'] = False
-            st.session_state['column_validation_profile_id'] = selected_profile['id']
-            st.session_state['schema_corrections_valid'] = {}
-            st.session_state['schema_correction_errors'] = {}
             st.session_state['uploaded_file_name'] = uploaded_file.name
         
         st.markdown(f"""
@@ -2417,37 +1900,19 @@ def run_main_app():
         </div>
         """, unsafe_allow_html=True)
         
-        # Validate columns when the selected profile has a published checkpoint.
+        # Perform initial inference if not done yet
         if not st.session_state.get('schema_review_done', False) or st.session_state.get('uploaded_file_name') != uploaded_file.name:
-            analysis_message = (
-                "Validating columns and preparing the schema review..."
-                if has_validation_checkpoint
-                else "Preparing the schema review without validation checks..."
-            )
-            with st.spinner(analysis_message):
+            with st.spinner("Analyzing your file and inferring data types for all sheets..."):
                 try:
                     # Load the file
                     file_ext = uploaded_file.name.split('.')[-1].lower()
                     
                     inferred_schemas = {}
                     raw_dataframes = {}
-                    raw_headers_by_sheet = {}
                     sheet_names = []
                     
                     if file_ext in {'xlsx', 'xlsm', 'xls'}:
-                        # Read the first row separately so duplicate headers remain visible.
-                        uploaded_file.seek(0)
-                        header_sheets = pd.read_excel(
-                            uploaded_file,
-                            sheet_name=None,
-                            header=None,
-                            nrows=1,
-                            dtype=str,
-                            keep_default_na=False,
-                            engine="openpyxl"
-                        )
-
-                        # Read all sheets using the existing application behavior.
+                        # For Excel, read all sheets
                         uploaded_file.seek(0)
                         all_sheets = pd.read_excel(
                             uploaded_file,
@@ -2457,90 +1922,29 @@ def run_main_app():
                             engine="openpyxl"
                         )
                         
+                        # Run inference for each sheet
                         for sheet_name, df_raw in all_sheets.items():
                             sheet_names.append(sheet_name)
                             raw_dataframes[sheet_name] = df_raw
-                            raw_headers_by_sheet[sheet_name] = _headers_from_first_row(
-                                header_sheets.get(sheet_name)
-                            )
+                            schema_info = perform_initial_inference(df_raw.copy())
+                            inferred_schemas[sheet_name] = schema_info
                         
                     elif file_ext == 'csv':
-                        # Read the first row separately so duplicate headers remain visible.
-                        uploaded_file.seek(0)
-                        header_frame = pd.read_csv(
-                            uploaded_file,
-                            header=None,
-                            nrows=1,
-                            dtype=str,
-                            keep_default_na=False,
-                            engine="python",
-                            on_bad_lines="skip"
-                        )
-
-                        # For CSV, continue treating the file as a single sheet.
+                        # For CSV, treat as single sheet
                         uploaded_file.seek(0)
                         df_raw = pd.read_csv(uploaded_file, dtype=str, keep_default_na=False, engine="python", on_bad_lines="skip")
                         sheet_name = uploaded_file.name.split('.')[0]  # Use filename without extension as sheet name
                         sheet_names = [sheet_name]
                         raw_dataframes[sheet_name] = df_raw
-                        raw_headers_by_sheet[sheet_name] = _headers_from_first_row(header_frame)
+                        schema_info = perform_initial_inference(df_raw.copy())
+                        inferred_schemas[sheet_name] = schema_info
                     else:
                         st.error("Unsupported file type. Please upload .xlsx, .xls, or .csv files.")
                         return
-
-                    if has_validation_checkpoint:
-                        validation_results = validate_uploaded_sheets(
-                            raw_headers_by_sheet,
-                            selected_profile,
-                        )
-                        header_validation_passed = bool(validation_results) and all(
-                            result["can_process"]
-                            for result in validation_results.values()
-                        )
-                    else:
-                        validation_results = {}
-                        header_validation_passed = True
-
-                    # Only infer values after the cheaper header validation succeeds.
-                    if header_validation_passed:
-                        for sheet_name, df_raw in raw_dataframes.items():
-                            inferred_schemas[sheet_name] = perform_initial_inference(
-                                df_raw.copy()
-                            )
-
-                        if has_validation_checkpoint:
-                            validation_results = add_data_type_validation(
-                                validation_results,
-                                inferred_schemas,
-                                selected_profile,
-                            )
-
-                    if has_validation_checkpoint:
-                        validation_passed = bool(validation_results) and all(
-                            result["can_process"]
-                            for result in validation_results.values()
-                        )
-                        schema_corrections_valid = {
-                            sheet_name: not bool(
-                                result.get("rename_required")
-                                or result.get("type_mismatches")
-                            )
-                            for sheet_name, result in validation_results.items()
-                        }
-                    else:
-                        validation_passed = True
-                        schema_corrections_valid = {
-                            sheet_name: True for sheet_name in sheet_names
-                        }
                     
                     st.session_state['inferred_schemas'] = inferred_schemas
                     st.session_state['raw_dataframes'] = raw_dataframes
                     st.session_state['sheet_names'] = sheet_names
-                    st.session_state['column_validation_results'] = validation_results
-                    st.session_state['column_validation_passed'] = validation_passed
-                    st.session_state['column_validation_profile_id'] = selected_profile['id']
-                    st.session_state['schema_corrections_valid'] = schema_corrections_valid
-                    st.session_state['schema_correction_errors'] = {}
                     # Set first sheet as selected by default
                     if sheet_names:
                         st.session_state['selected_sheet'] = sheet_names[0]
@@ -2555,18 +1959,9 @@ def run_main_app():
                     """, unsafe_allow_html=True)
                     st.exception(e)
                     return
-
-        render_column_validation_results(
-            st.session_state.get('column_validation_results', {}),
-            selected_profile,
-        )
         
         # Display Schema Review Table
-        if (
-            st.session_state.get('column_validation_passed')
-            and st.session_state.get('inferred_schemas')
-            and not st.session_state.get('processed', False)
-        ):
+        if st.session_state.get('inferred_schemas') and not st.session_state.get('processed', False):
             st.markdown("---")
             st.markdown('<h2>Schema Review</h2>', unsafe_allow_html=True)
             
@@ -2678,8 +2073,6 @@ def run_main_app():
                             
                             # Info message about form pattern
                             st.info("💡 **Tip:** Make all your schema changes below, then click 'Apply Schema Changes' to update them all at once. This is faster for large datasets!")
-
-                            schema_progress_key = f"schema_changes_applying_{sheet_name}"
                             
                             # Wrap schema review in a form to batch changes
                             with st.form(key=f"schema_form_{sheet_name}", clear_on_submit=False):
@@ -2810,17 +2203,7 @@ def run_main_app():
                                 # Submit button to apply all changes at once
                                 col1, col2, col3 = st.columns([1, 1, 1])
                                 with col2:
-                                    apply_changes = st.form_submit_button(
-                                        "Apply Schema Changes",
-                                        use_container_width=True,
-                                        type="primary",
-                                        on_click=_start_schema_apply,
-                                        args=(sheet_name,),
-                                    )
-
-                                schema_status = None
-                                if st.session_state.get(schema_progress_key, False):
-                                    schema_status = st.status("Applying schema changes...", state="running", expanded=False)
+                                    apply_changes = st.form_submit_button("Apply Schema Changes", use_container_width=True, type="primary")
                                 
                                 # Apply all changes when form is submitted
                                 if apply_changes:
@@ -2830,13 +2213,13 @@ def run_main_app():
                                     # Batch update all column types
                                     for col_name, selected_type in form_selections.items():
                                         st.session_state['user_selected_types'][sheet_name][col_name] = selected_type
-
+                                    
                                     # Update column renames
                                     if sheet_name not in st.session_state['user_column_renames']:
                                         st.session_state['user_column_renames'][sheet_name] = {}
                                     for col_name, new_name in form_renames.items():
                                         st.session_state['user_column_renames'][sheet_name][col_name] = new_name
-
+                                    
                                     # Update date formats
                                     if sheet_name not in st.session_state['user_selected_date_formats']:
                                         st.session_state['user_selected_date_formats'][sheet_name] = {}
@@ -2847,47 +2230,17 @@ def run_main_app():
                                         elif col_name in st.session_state['user_selected_date_formats'].get(sheet_name, {}):
                                             # Remove date format if column type changed away from DATE/TIMESTAMP
                                             del st.session_state['user_selected_date_formats'][sheet_name][col_name]
-
-                                    review_result = validate_schema_review_changes(
-                                        form_selections,
-                                        form_renames,
-                                        selected_profile,
-                                    )
-                                    st.session_state.setdefault('schema_corrections_valid', {})[sheet_name] = review_result["is_valid"]
-                                    if review_result["is_valid"]:
-                                        st.session_state.setdefault('schema_correction_errors', {}).pop(sheet_name, None)
-                                    else:
-                                        st.session_state.setdefault('schema_correction_errors', {})[sheet_name] = schema_correction_error_message(review_result)
-
-                                    st.session_state[schema_progress_key] = False
-                                    if schema_status is not None:
-                                        schema_status.update(
-                                            label=(
-                                                "✅ Schema changes applied! You can now process the file."
-                                                if review_result["is_valid"]
-                                                else "Schema changes still need attention."
-                                            ),
-                                            state="complete" if review_result["is_valid"] else "error",
-                                            expanded=False,
-                                        )
+                                    
+                                    st.success("✅ Schema changes applied! You can now process the file.")
+                                    st.rerun()
                             
                             # Process button for this specific sheet (inside the tab)
                             st.markdown("---")
-                            correction_error = st.session_state.get('schema_correction_errors', {}).get(sheet_name)
-                            if correction_error:
-                                st.error(correction_error)
-                            sheet_schema_valid = st.session_state.get('schema_corrections_valid', {}).get(sheet_name, False)
                             process_btn = st.button(
                                 f"Process {sheet_name}",
                                 type="primary",
                                 use_container_width=True,
-                                key=f"process_sheet_{sheet_name}",
-                                disabled=not sheet_schema_valid,
-                                help=(
-                                    None
-                                    if sheet_schema_valid
-                                    else "Correct the highlighted names or types, then apply the schema changes."
-                                ),
+                                key=f"process_sheet_{sheet_name}"
                             )
                             
                             if process_btn:
@@ -2956,14 +2309,6 @@ def run_main_app():
                                             processed_sheets = st.session_state.get('processed_sheets', set())
                                             if all_sheets.issubset(processed_sheets):
                                                 st.session_state['processed'] = True
-
-                                            _record_successful_processing(
-                                                supabase_url,
-                                                supabase_publishable_key,
-                                                selected_profile,
-                                                file_ext,
-                                                [sheet_name],
-                                            )
                                             
                                             st.success(f"✅ {sheet_name} processed successfully!")
                                             st.rerun()
@@ -3055,8 +2400,6 @@ def run_main_app():
                     
                     # Info message about form pattern
                     st.info("💡 **Tip:** Make all your schema changes below, then click 'Apply Schema Changes' to update them all at once. This is faster for large datasets!")
-
-                    schema_progress_key = f"schema_changes_applying_{selected_sheet}"
                     
                     # Wrap schema review in a form to batch changes
                     with st.form(key=f"schema_form_{selected_sheet}", clear_on_submit=False):
@@ -3187,17 +2530,7 @@ def run_main_app():
                         # Submit button to apply all changes at once
                         col1, col2, col3 = st.columns([1, 1, 1])
                         with col2:
-                            apply_changes = st.form_submit_button(
-                                "Apply Schema Changes",
-                                use_container_width=True,
-                                type="primary",
-                                on_click=_start_schema_apply,
-                                args=(selected_sheet,),
-                            )
-
-                        schema_status = None
-                        if st.session_state.get(schema_progress_key, False):
-                            schema_status = st.status("Applying schema changes...", state="running", expanded=False)
+                            apply_changes = st.form_submit_button("Apply Schema Changes", use_container_width=True, type="primary")
                         
                         # Apply all changes when form is submitted
                         if apply_changes:
@@ -3207,13 +2540,13 @@ def run_main_app():
                             # Batch update all column types
                             for col_name, selected_type in form_selections.items():
                                 st.session_state['user_selected_types'][selected_sheet][col_name] = selected_type
-
+                            
                             # Update column renames
                             if selected_sheet not in st.session_state['user_column_renames']:
                                 st.session_state['user_column_renames'][selected_sheet] = {}
                             for col_name, new_name in form_renames.items():
                                 st.session_state['user_column_renames'][selected_sheet][col_name] = new_name
-
+                            
                             # Update date formats
                             if selected_sheet not in st.session_state['user_selected_date_formats']:
                                 st.session_state['user_selected_date_formats'][selected_sheet] = {}
@@ -3224,48 +2557,13 @@ def run_main_app():
                                 elif col_name in st.session_state['user_selected_date_formats'].get(selected_sheet, {}):
                                     # Remove date format if column type changed away from DATE/TIMESTAMP
                                     del st.session_state['user_selected_date_formats'][selected_sheet][col_name]
-
-                            review_result = validate_schema_review_changes(
-                                form_selections,
-                                form_renames,
-                                selected_profile,
-                            )
-                            st.session_state.setdefault('schema_corrections_valid', {})[selected_sheet] = review_result["is_valid"]
-                            if review_result["is_valid"]:
-                                st.session_state.setdefault('schema_correction_errors', {}).pop(selected_sheet, None)
-                            else:
-                                st.session_state.setdefault('schema_correction_errors', {})[selected_sheet] = schema_correction_error_message(review_result)
-
-                            st.session_state[schema_progress_key] = False
-                            if schema_status is not None:
-                                schema_status.update(
-                                    label=(
-                                        "✅ Schema changes applied! You can now process the file."
-                                        if review_result["is_valid"]
-                                        else "Schema changes still need attention."
-                                    ),
-                                    state="complete" if review_result["is_valid"] else "error",
-                                    expanded=False,
-                                )
+                            
+                            st.success("✅ Schema changes applied! You can now process the file.")
+                            st.rerun()
                     
                     # Process button for single sheet (outside form, after schema review)
                     st.markdown("---")
-                    correction_error = st.session_state.get('schema_correction_errors', {}).get(selected_sheet)
-                    if correction_error:
-                        st.error(correction_error)
-                    selected_schema_valid = st.session_state.get('schema_corrections_valid', {}).get(selected_sheet, False)
-                    process_with_schema_btn = st.button(
-                        "Process with this schema",
-                        type="primary",
-                        use_container_width=True,
-                        key="process_with_schema",
-                        disabled=not selected_schema_valid,
-                        help=(
-                            None
-                            if selected_schema_valid
-                            else "Correct the highlighted names or types, then apply the schema changes."
-                        ),
-                    )
+                    process_with_schema_btn = st.button("Process with this schema", type="primary", use_container_width=True, key="process_with_schema")
                     
                     if process_with_schema_btn:
                         with st.spinner("Processing your file with the selected schemas..."):
@@ -3327,13 +2625,6 @@ def run_main_app():
                                     
                                     st.session_state['processed'] = True
                                     st.session_state['schema_review_done'] = True
-                                    _record_successful_processing(
-                                        supabase_url,
-                                        supabase_publishable_key,
-                                        selected_profile,
-                                        file_ext,
-                                        st.session_state.get('sheet_names', []),
-                                    )
                                     st.rerun()
                             
                             except Exception as e:
